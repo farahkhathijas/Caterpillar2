@@ -1,0 +1,80 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: #101010;
+    color: #ffffff;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: #171717;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: #333333;
+    border-radius: 4px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: #ffcc00;
+  }
+}
+
+.industrial-card {
+  background-color: #202020;
+  border: 1px solid #2e2e2e;
+  border-radius: 0.75rem;
+}
+
+.industrial-input {
+  background-color: #292929;
+  border: 1px solid #383838;
+  color: #ffffff;
+  border-radius: 0.5rem;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.industrial-input:focus {
+  outline: none;
+  border-color: #ffcc00;
+  box-shadow: 0 0 0 1px rgba(255, 204, 0, 0.35);
+}
+
+.industrial-btn-primary {
+  background-color: #ffcc00;
+  color: #101010;
+  font-weight: 600;
+  border-radius: 0.5rem;
+  transition: background-color 150ms ease, transform 100ms ease;
+}
+
+.industrial-btn-primary:hover:not(:disabled) {
+  background-color: #e6b800;
+}
+
+.industrial-btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.industrial-btn-secondary {
+  background-color: #292929;
+  color: #ffffff;
+  border: 1px solid #383838;
+  font-weight: 500;
+  border-radius: 0.5rem;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.industrial-btn-secondary:hover:not(:disabled) {
+  background-color: #323232;
+  border-color: #4a4a4a;
+}
