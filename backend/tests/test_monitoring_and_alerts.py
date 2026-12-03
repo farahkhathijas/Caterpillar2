@@ -1,4 +1,5 @@
-from app.db.models import Alert, Device, DeviceStatus
+from datetime import datetime, timezone
+from app.db.models import Alert, Device, DeviceHistory, DeviceStatus, DiscoveryLog
 from app.services.monitoring_engine import monitoring_engine
 from app.services.ping_service import PingResult
 
@@ -70,3 +71,62 @@ def test_monitoring_status_transitions_and_alert_deduplication(client, db_sessio
     dash = client.get("/api/monitoring/dashboard")
     assert dash.status_code == 200
     assert dash.json()["stats"]["total_devices"] == 1
+
+
+def test_run_once_and_bulk_register_discovered_hosts(client, db_session):
+    scan = DiscoveryLog(
+        scan_id="scan-test-bulk",
+        target_cidr="127.0.0.1/32",
+        methods_used="ICMP,Local",
+        status="completed",
+        hosts_scanned=1,
+        hosts_discovered=1,
+        newly_discovered_count=1,
+        results_json=[
+            {
+                "ip_address": "127.0.0.1",
+                "mac_address": "A8:E2:91:94:A5:C8",
+                "mac_type": "ieee",
+                "hostname": "TEST-HOST",
+                "manufacturer": "HP",
+                "model_number": "Victus 15",
+                "serial_number": "SN999",
+                "sys_descr": "Windows 11 Pro",
+                "network_role": "Local Host",
+                "discovery_methods": ["ICMP", "Local"],
+                "discovered_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    )
+    db_session.add(scan)
+    db_session.commit()
+
+    reg_resp = client.post("/api/discovery/register-hosts", json={"scan_id": "scan-test-bulk"})
+    assert reg_resp.status_code == 200, reg_resp.text
+    reg_data = reg_resp.json()
+    assert reg_data["registered_count"] == 1
+    assert reg_data["devices"][0]["manufacturer"] == "HP"
+    assert reg_data["devices"][0]["model_number"] == "Victus 15"
+    assert reg_data["devices"][0]["hostname"] == "TEST-HOST"
+    assert reg_data["devices"][0]["status_record"]["status"] in ("online", "warning")
+    assert reg_data["cycle_summary"]["checked_devices"] == 1
+
+    # Manual run-once should force-record a ping_sample and update dashboard trends
+    run_resp = client.post("/api/monitoring/run-once")
+    assert run_resp.status_code == 200, run_resp.text
+    run_data = run_resp.json()
+    assert run_data["completed"] is True
+    assert run_data["checked_devices"] == 1
+    assert run_data["online_devices"] + run_data["warning_devices"] == 1
+    assert run_data["last_cycle_at"].endswith("+00:00")
+
+    samples = db_session.query(DeviceHistory).filter(DeviceHistory.event_type == "ping_sample").all()
+    assert len(samples) >= 1
+
+    dash_resp = client.get("/api/monitoring/dashboard")
+    assert dash_resp.status_code == 200
+    dash = dash_resp.json()
+    assert dash["stats"]["total_devices"] == 1
+    assert dash["stats"]["newly_discovered_devices"] == 0
+    assert len(dash["trends"]) >= 1
+    assert dash["trends"][0]["recorded_at"].endswith("+00:00")

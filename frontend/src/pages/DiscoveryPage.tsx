@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   CheckCircle2,
@@ -19,6 +19,21 @@ import type {
 import { formatTimestamp, formatValueOrNA } from '../components/common/StatusBadge';
 import { DeviceForm } from '../components/devices/DeviceFormModal';
 
+function inferDeviceType(host: DiscoveredHost): string {
+  const role = (host.network_role || '').toLowerCase();
+  const sys = (host.sys_descr || '').toLowerCase();
+  if (role.includes('gateway')) return 'Industrial Gateway';
+  if (sys.includes('switch')) return 'Network Switch';
+  if (
+    sys.includes('windows') ||
+    role.includes('local host') ||
+    host.discovery_methods.includes('WMI')
+  ) {
+    return 'Workstation';
+  }
+  return 'Other';
+}
+
 export const DiscoveryPage: React.FC = () => {
   const { discoveryProgress, refreshAll } = useMonitoring();
   const [subnets, setSubnets] = useState<LocalSubnet[]>([]);
@@ -26,8 +41,12 @@ export const DiscoveryPage: React.FC = () => {
   const [authorizedConfirmed, setAuthorizedConfirmed] = useState(false);
   const [useArp, setUseArp] = useState(true);
   const [useIcmp, setUseIcmp] = useState(true);
+  const [useSsdp, setUseSsdp] = useState(true);
+  const [useHttpProbe, setUseHttpProbe] = useState(true);
   const [useSnmp, setUseSnmp] = useState(false);
   const [useWmi, setUseWmi] = useState(false);
+  const [wmiEnabledInSettings, setWmiEnabledInSettings] = useState<boolean | null>(null);
+  const [snmpCommunity, setSnmpCommunity] = useState('public');
   const [snmpUsername, setSnmpUsername] = useState('');
   const [snmpAuthProto, setSnmpAuthProto] = useState('SHA');
   const [snmpAuthPw, setSnmpAuthPw] = useState('');
@@ -35,19 +54,25 @@ export const DiscoveryPage: React.FC = () => {
   const [snmpPrivPw, setSnmpPrivPw] = useState('');
   const [latestScan, setLatestScan] = useState<DiscoveryLog | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [registeringAll, setRegisteringAll] = useState(false);
   const [registerHost, setRegisterHost] = useState<DiscoveredHost | null>(null);
 
   const loadDiscoveryState = async () => {
     try {
-      const [localList, results] = await Promise.all([
+      const [localList, results, settings] = await Promise.all([
         api.getLocalSubnets(),
         api.getDiscoveryResults(),
+        api.getSettings().catch(() => null),
       ]);
       setSubnets(localList);
       if (localList.length > 0 && !latestScan) {
         const firstAuth = localList.find((s) => s.authorized) || localList[0];
         setCidr(firstAuth.cidr);
+      }
+      if (settings) {
+        setWmiEnabledInSettings(settings.enable_wmi_discovery);
       }
       setLatestScan(results);
     } catch {
@@ -97,13 +122,16 @@ export const DiscoveryPage: React.FC = () => {
         authorized_confirmed: authorizedConfirmed,
         use_arp: useArp,
         use_icmp: useIcmp,
+        use_ssdp: useSsdp,
+        use_http_probe: useHttpProbe,
         use_snmp: useSnmp,
         use_wmi: useWmi,
-        snmp_username: useSnmp ? snmpUsername : undefined,
-        snmp_auth_protocol: useSnmp ? snmpAuthProto : undefined,
-        snmp_auth_password: useSnmp ? snmpAuthPw : undefined,
-        snmp_priv_protocol: useSnmp ? snmpPrivProto : undefined,
-        snmp_priv_password: useSnmp ? snmpPrivPw : undefined,
+        snmp_community: useSnmp && !snmpUsername.trim() ? snmpCommunity.trim() || 'public' : undefined,
+        snmp_username: useSnmp && snmpUsername.trim() ? snmpUsername.trim() : undefined,
+        snmp_auth_protocol: useSnmp && snmpUsername.trim() ? snmpAuthProto : undefined,
+        snmp_auth_password: useSnmp && snmpUsername.trim() ? snmpAuthPw : undefined,
+        snmp_priv_protocol: useSnmp && snmpUsername.trim() ? snmpPrivProto : undefined,
+        snmp_priv_password: useSnmp && snmpUsername.trim() ? snmpPrivPw : undefined,
       });
       setLatestScan(res);
     } catch (err) {
@@ -129,15 +157,61 @@ export const DiscoveryPage: React.FC = () => {
     await refreshAll();
   };
 
+  const handleRegisterAllUnregistered = async () => {
+    if (!latestScan) return;
+    setError(null);
+    setNotice(null);
+    setRegisteringAll(true);
+    try {
+      const res = await api.registerDiscoveredHosts({ scan_id: latestScan.scan_id });
+      await loadDiscoveryState();
+      await refreshAll();
+      setNotice(
+        res.registered_count > 0
+          ? `Registered ${res.registered_count} host${
+              res.registered_count === 1 ? '' : 's'
+            } and completed initial live ping check.`
+          : 'All discovered hosts are already registered.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to register discovered hosts.');
+    } finally {
+      setRegisteringAll(false);
+    }
+  };
+
+  const registerPrefill = useMemo<Partial<DeviceCreatePayload> | undefined>(() => {
+    if (!registerHost) return undefined;
+    return {
+      device_name:
+        registerHost.hostname ||
+        (registerHost.manufacturer && registerHost.model_number
+          ? `${registerHost.manufacturer} ${registerHost.model_number}`
+          : `${registerHost.manufacturer || registerHost.network_role || 'Network Host'} (${registerHost.ip_address})`),
+      device_type: inferDeviceType(registerHost),
+      ip_address: registerHost.ip_address,
+      mac_address: registerHost.mac_address || '',
+      hostname: registerHost.hostname || '',
+      manufacturer: registerHost.manufacturer || '',
+      model_number: registerHost.model_number || '',
+      serial_number: registerHost.serial_number || '',
+      description: registerHost.sys_descr || '',
+      sys_descr: registerHost.sys_descr || '',
+      discovery_source: 'network_discovery',
+      monitoring_enabled: true,
+    };
+  }, [registerHost]);
+
   const hosts = latestScan?.results_json || [];
+  const unregisteredCount = hosts.filter((h) => !h.already_registered).length;
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold text-white">Agentless Network Discovery</h1>
         <p className="text-sm text-[#A3A3A3] mt-0.5">
-          Scan explicitly authorized local subnets using ARP, ICMP, SNMPv3, and optional Windows WMI.
-          Missing metadata is reported as Not Available.
+          Scan explicitly authorized local subnets using ARP, ICMP, DNS/mDNS/LLMNR/NetBIOS, UPnP/SSDP,
+          SNMPv2c/v3, HTTP/TLS, and optional Windows WMI. Missing metadata is reported as Not Available.
         </p>
       </div>
 
@@ -198,7 +272,7 @@ export const DiscoveryPage: React.FC = () => {
             <span className="block text-xs font-medium text-[#A3A3A3]">
               Discovery Protocols
             </span>
-            <div className="grid grid-cols-2 gap-2.5 text-xs">
+            <div className="grid grid-cols-2 gap-2 text-xs">
               <label className="flex items-center gap-2 p-2.5 rounded-lg bg-[#181818] border border-[#2E2E2E] cursor-pointer">
                 <input
                   type="checkbox"
@@ -206,7 +280,7 @@ export const DiscoveryPage: React.FC = () => {
                   onChange={(e) => setUseArp(e.target.checked)}
                   className="accent-[#FFCC00]"
                 />
-                <span>ARP Table</span>
+                <span>ARP + Local NIC</span>
               </label>
               <label className="flex items-center gap-2 p-2.5 rounded-lg bg-[#181818] border border-[#2E2E2E] cursor-pointer">
                 <input
@@ -215,7 +289,25 @@ export const DiscoveryPage: React.FC = () => {
                   onChange={(e) => setUseIcmp(e.target.checked)}
                   className="accent-[#FFCC00]"
                 />
-                <span>ICMP Sweep</span>
+                <span>ICMP + Names</span>
+              </label>
+              <label className="flex items-center gap-2 p-2.5 rounded-lg bg-[#181818] border border-[#2E2E2E] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={useSsdp}
+                  onChange={(e) => setUseSsdp(e.target.checked)}
+                  className="accent-[#FFCC00]"
+                />
+                <span>UPnP / SSDP</span>
+              </label>
+              <label className="flex items-center gap-2 p-2.5 rounded-lg bg-[#181818] border border-[#2E2E2E] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={useHttpProbe}
+                  onChange={(e) => setUseHttpProbe(e.target.checked)}
+                  className="accent-[#FFCC00]"
+                />
+                <span>HTTP / TLS Info</span>
               </label>
               <label className="flex items-center gap-2 p-2.5 rounded-lg bg-[#181818] border border-[#2E2E2E] cursor-pointer">
                 <input
@@ -224,7 +316,7 @@ export const DiscoveryPage: React.FC = () => {
                   onChange={(e) => setUseSnmp(e.target.checked)}
                   className="accent-[#FFCC00]"
                 />
-                <span>SNMPv3 Probe</span>
+                <span>SNMP Probe</span>
               </label>
               <label className="flex items-center gap-2 p-2.5 rounded-lg bg-[#181818] border border-[#2E2E2E] cursor-pointer">
                 <input
@@ -236,6 +328,15 @@ export const DiscoveryPage: React.FC = () => {
                 <span>Windows WMI</span>
               </label>
             </div>
+            {useWmi && wmiEnabledInSettings === false && (
+              <p className="text-[11px] text-[#F59E0B]">
+                Remote Windows WMI is disabled in{' '}
+                <Link to="/settings" className="underline text-[#FFCC00]">
+                  Settings
+                </Link>
+                . Local host hardware details are still collected automatically.
+              </p>
+            )}
           </div>
 
           <div className="flex flex-col justify-between gap-4">
@@ -276,12 +377,19 @@ export const DiscoveryPage: React.FC = () => {
         </div>
 
         {useSnmp && (
-          <div className="grid grid-cols-1 md:grid-cols-5 gap-3 pt-3 border-t border-[#2E2E2E]">
+          <div className="grid grid-cols-1 md:grid-cols-6 gap-3 pt-3 border-t border-[#2E2E2E]">
+            <input
+              type="text"
+              value={snmpCommunity}
+              onChange={(e) => setSnmpCommunity(e.target.value)}
+              placeholder="SNMPv2c Community (default: public)"
+              className="industrial-input px-3 py-1.5 text-xs"
+            />
             <input
               type="text"
               value={snmpUsername}
               onChange={(e) => setSnmpUsername(e.target.value)}
-              placeholder="SNMPv3 Username"
+              placeholder="SNMPv3 Username (optional)"
               className="industrial-input px-3 py-1.5 text-xs"
             />
             <select
@@ -372,14 +480,36 @@ export const DiscoveryPage: React.FC = () => {
 
       {/* Discovered Hosts Table */}
       <div className="industrial-card overflow-hidden">
-        <div className="px-5 py-4 border-b border-[#2E2E2E] flex items-center justify-between">
-          <h2 className="text-sm font-semibold uppercase tracking-wider text-white">
-            Discovered Network Hosts ({hosts.length})
-          </h2>
-          <span className="text-xs text-[#A3A3A3]">
-            Review hosts before registering to inventory
-          </span>
+        <div className="px-5 py-4 border-b border-[#2E2E2E] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold uppercase tracking-wider text-white">
+              Discovered Network Hosts ({hosts.length})
+            </h2>
+            <span className="text-xs text-[#A3A3A3]">
+              Registered devices are synced automatically on scan completion
+            </span>
+          </div>
+          {unregisteredCount > 0 && (
+            <button
+              onClick={() => void handleRegisterAllUnregistered()}
+              disabled={registeringAll}
+              className="industrial-btn-primary px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <PlusCircle className="w-3.5 h-3.5" />
+              {registeringAll
+                ? 'Registering...'
+                : `Register & Monitor All (${unregisteredCount})`}
+            </button>
+          )}
         </div>
+        {notice && (
+          <div className="mx-5 mt-4 p-3 rounded-lg bg-[#22C55E]/15 border border-[#22C55E]/35 text-xs text-[#86EFAC] flex items-center justify-between gap-3">
+            <span>{notice}</span>
+            <Link to="/" className="text-[#FFCC00] font-semibold hover:underline shrink-0">
+              View Dashboard →
+            </Link>
+          </div>
+        )}
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="bg-[#181818] text-[#A3A3A3] uppercase tracking-wider border-b border-[#2E2E2E]">
@@ -387,8 +517,9 @@ export const DiscoveryPage: React.FC = () => {
                 <th className="px-4 py-3">IP Address</th>
                 <th className="px-4 py-3">MAC Address</th>
                 <th className="px-4 py-3">Hostname</th>
-                <th className="px-4 py-3">Manufacturer (OUI)</th>
-                <th className="px-4 py-3">Model / SysDescr</th>
+                <th className="px-4 py-3">Manufacturer</th>
+                <th className="px-4 py-3">Model & Serial</th>
+                <th className="px-4 py-3">System / OS Details</th>
                 <th className="px-4 py-3">Methods</th>
                 <th className="px-4 py-3">Ping</th>
                 <th className="px-4 py-3 text-right">Registration</th>
@@ -397,30 +528,60 @@ export const DiscoveryPage: React.FC = () => {
             <tbody className="divide-y divide-[#2A2A2A]">
               {hosts.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-10 text-center text-[#A3A3A3]">
+                  <td colSpan={9} className="px-4 py-10 text-center text-[#A3A3A3]">
                     No discovered hosts in the latest scan. Enter an authorized subnet above and click Start Discovery.
                   </td>
                 </tr>
               ) : (
                 hosts.map((host) => (
-                  <tr key={host.ip_address} className="hover:bg-[#262626]">
+                  <tr key={host.ip_address} className="hover:bg-[#262626] align-top">
                     <td className="px-4 py-3 font-mono font-semibold text-white">
-                      {host.ip_address}
+                      <div>{host.ip_address}</div>
+                      {host.network_role && (
+                        <span className="mt-1 inline-block px-1.5 py-0.5 rounded bg-[#FFCC00]/15 border border-[#FFCC00]/30 text-[10px] font-sans text-[#FFCC00]">
+                          {host.network_role}
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-mono text-[#A3A3A3]">
-                      {formatValueOrNA(host.mac_address)}
+                      <div>{formatValueOrNA(host.mac_address)}</div>
+                      {host.mac_type === 'randomized' && (
+                        <div className="text-[10px] font-sans text-[#F59E0B] mt-0.5">
+                          Randomized / Private MAC
+                        </div>
+                      )}
                     </td>
-                    <td className="px-4 py-3 text-white">
+                    <td className="px-4 py-3 text-white font-mono">
                       {formatValueOrNA(host.hostname)}
                     </td>
-                    <td className="px-4 py-3 text-[#A3A3A3]">
-                      {formatValueOrNA(host.manufacturer)}
+                    <td className="px-4 py-3 text-[#D4D4D4]">
+                      <div>{formatValueOrNA(host.manufacturer)}</div>
+                      {!host.manufacturer && host.mac_type === 'randomized' && (
+                        <div className="text-[10px] text-[#737373] mt-0.5">
+                          No IEEE OUI (privacy MAC)
+                        </div>
+                      )}
                     </td>
-                    <td className="px-4 py-3 text-[#A3A3A3] max-w-xs truncate">
-                      {formatValueOrNA(host.model_number || host.sys_descr)}
+                    <td className="px-4 py-3 text-[#D4D4D4]">
+                      <div>{formatValueOrNA(host.model_number)}</div>
+                      {host.serial_number && (
+                        <div className="text-[10px] font-mono text-[#A3A3A3] mt-0.5">
+                          S/N: {host.serial_number}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-[#A3A3A3] max-w-xs">
+                      <div className="line-clamp-2" title={host.sys_descr || undefined}>
+                        {formatValueOrNA(host.sys_descr)}
+                      </div>
+                      {host.wmi_status === 'disabled_in_settings' && (
+                        <div className="text-[10px] text-[#F59E0B] mt-0.5">
+                          WMI disabled in Settings
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3">
-                      <div className="flex flex-wrap gap-1">
+                      <div className="flex flex-wrap gap-1 max-w-[170px]">
                         {host.discovery_methods.map((m) => (
                           <span
                             key={m}
@@ -431,10 +592,10 @@ export const DiscoveryPage: React.FC = () => {
                         ))}
                       </div>
                     </td>
-                    <td className="px-4 py-3 font-mono text-white">
+                    <td className="px-4 py-3 font-mono text-white whitespace-nowrap">
                       {host.response_time_ms != null ? `${host.response_time_ms} ms` : 'Not Available'}
                     </td>
-                    <td className="px-4 py-3 text-right">
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
                       {host.already_registered ? (
                         <Link
                           to={`/devices/${host.registered_device_id}`}
@@ -465,20 +626,7 @@ export const DiscoveryPage: React.FC = () => {
         <DeviceForm
           isModal
           submitLabel={`Register ${registerHost.ip_address}`}
-          prefill={{
-            device_name:
-              registerHost.hostname ||
-              `${registerHost.manufacturer || 'Network Host'} (${registerHost.ip_address})`,
-            device_type: 'Other',
-            ip_address: registerHost.ip_address,
-            mac_address: registerHost.mac_address || '',
-            hostname: registerHost.hostname || '',
-            manufacturer: registerHost.manufacturer || '',
-            model_number: registerHost.model_number || '',
-            serial_number: registerHost.serial_number || '',
-            discovery_source: 'network_discovery',
-            monitoring_enabled: true,
-          }}
+          prefill={registerPrefill}
           onSubmit={handleRegisterDiscovered}
           onCancel={() => setRegisterHost(null)}
         />

@@ -84,6 +84,11 @@ class MonitoringEngine:
 
     async def run_single_cycle(self) -> int:
         """Execute one full ICMP check cycle across all monitoring-enabled devices."""
+        summary = await self.run_cycle_with_summary(force_sample=False)
+        return int(summary["interval_seconds"])
+
+    async def run_cycle_with_summary(self, force_sample: bool = False) -> dict:
+        """Execute a monitoring cycle across all monitoring-enabled devices and return cycle metrics."""
         db = db_session_module.SessionLocal()
         try:
             interval, timeout_sec, warning_ms = self._get_runtime_config(db)
@@ -94,7 +99,16 @@ class MonitoringEngine:
             )
             if not devices:
                 self._last_cycle_at = datetime.now(timezone.utc)
-                return interval
+                return {
+                    "interval_seconds": interval,
+                    "checked_devices": 0,
+                    "online_devices": 0,
+                    "offline_devices": 0,
+                    "warning_devices": 0,
+                    "unknown_devices": 0,
+                    "avg_ping_ms": None,
+                    "last_cycle_at": self._last_cycle_at.isoformat(),
+                }
 
             sem = asyncio.Semaphore(32)
 
@@ -127,6 +141,8 @@ class MonitoringEngine:
 
             results = await asyncio.gather(*[_check(d) for d in devices])
             updates = []
+            counts = {"online": 0, "offline": 0, "warning": 0, "unknown": 0}
+            latencies: list[float] = []
             for dev_id, ping_res, snmp_res in results:
                 payload = self.apply_check_result(
                     db=db,
@@ -134,12 +150,19 @@ class MonitoringEngine:
                     ping_res=ping_res,
                     snmp_res=snmp_res,
                     warning_latency_ms=warning_ms,
+                    force_sample=force_sample,
                 )
                 if payload:
                     updates.append(payload)
+                    st = payload["status"]
+                    if st in counts:
+                        counts[st] += 1
+                    if payload.get("response_time_ms") is not None and st in ("online", "warning"):
+                        latencies.append(float(payload["response_time_ms"]))
 
             db.commit()
             self._last_cycle_at = datetime.now(timezone.utc)
+            avg_ping = round(sum(latencies) / len(latencies), 2) if latencies else None
 
             if updates:
                 await ws_manager.broadcast(
@@ -150,7 +173,16 @@ class MonitoringEngine:
                         "devices": updates,
                     },
                 )
-            return interval
+            return {
+                "interval_seconds": interval,
+                "checked_devices": len(updates),
+                "online_devices": counts["online"],
+                "offline_devices": counts["offline"],
+                "warning_devices": counts["warning"],
+                "unknown_devices": counts["unknown"],
+                "avg_ping_ms": avg_ping,
+                "last_cycle_at": self._last_cycle_at.isoformat(),
+            }
         finally:
             db.close()
 
@@ -212,6 +244,7 @@ class MonitoringEngine:
         ping_res,
         snmp_res=None,
         warning_latency_ms: float = 150.0,
+        force_sample: bool = False,
     ) -> Optional[dict]:
         """Update device_status, record history, and manage deduplicated alerts."""
         device = db.get(Device, device_id)
@@ -351,7 +384,7 @@ class MonitoringEngine:
         else:
             last_sample = self._last_sample_time.get(device.id)
             sample_interval = get_settings().HISTORY_SAMPLE_INTERVAL_SECONDS
-            if last_sample is None or (now - last_sample).total_seconds() >= sample_interval:
+            if force_sample or last_sample is None or (now - last_sample).total_seconds() >= sample_interval:
                 self._last_sample_time[device.id] = now
                 db.add(
                     DeviceHistory(
@@ -360,7 +393,7 @@ class MonitoringEngine:
                         previous_status=prev_status,
                         new_status=new_status,
                         response_time_ms=status_rec.response_time_ms,
-                        details="Periodic ICMP check",
+                        details="Manual ICMP check" if force_sample else "Periodic ICMP check",
                     )
                 )
 

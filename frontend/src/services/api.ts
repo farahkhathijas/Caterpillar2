@@ -5,8 +5,10 @@ import type {
   Device,
   DeviceCreatePayload,
   DeviceHistoryItem,
+  DiscoveredHost,
   DiscoveryLog,
   LocalSubnet,
+  PingCycleSummary,
   SystemSettings,
   UserProfile,
 } from '../types';
@@ -129,6 +131,13 @@ export const api = {
       error: string | null;
     }>(`/api/devices/${id}/snmp`, { method: 'POST' }),
 
+  discoverDeviceMetadata: (id: number) =>
+    request<{
+      device: Device;
+      updated_fields: string[];
+      discovered: DiscoveredHost;
+    }>(`/api/devices/${id}/discover`, { method: 'POST' }),
+
   getDeviceHistory: (id: number, limit = 100) =>
     request<DeviceHistoryItem[]>(`/api/devices/${id}/history?limit=${limit}`),
 
@@ -156,7 +165,18 @@ export const api = {
     request<{ running: boolean }>('/api/monitoring/stop', { method: 'POST' }),
 
   runMonitoringOnce: () =>
-    request<{ completed: boolean }>('/api/monitoring/run-once', { method: 'POST' }),
+    request<PingCycleSummary>('/api/monitoring/run-once', { method: 'POST' }),
+
+  registerDiscoveredHosts: (payload?: { scan_id?: string; ip_addresses?: string[] }) =>
+    request<{
+      registered_count: number;
+      skipped_count: number;
+      devices: Device[];
+      cycle_summary: PingCycleSummary | null;
+    }>('/api/discovery/register-hosts', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
 
   getLocalSubnets: () => request<LocalSubnet[]>('/api/discovery/local-subnets'),
 
@@ -167,8 +187,11 @@ export const api = {
     use_icmp: boolean;
     use_snmp: boolean;
     use_wmi: boolean;
+    use_ssdp?: boolean;
+    use_http_probe?: boolean;
     snmp_port?: number;
     snmp_username?: string;
+    snmp_community?: string;
     snmp_auth_protocol?: string;
     snmp_auth_password?: string;
     snmp_priv_protocol?: string;

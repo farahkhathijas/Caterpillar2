@@ -58,6 +58,8 @@ export const DeviceForm: React.FC<DeviceFormProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const prefillKey = prefill ? JSON.stringify(prefill) : '';
+
   useEffect(() => {
     if (initialDevice) {
       setForm({
@@ -89,7 +91,8 @@ export const DeviceForm: React.FC<DeviceFormProps> = ({
         ...prefill,
       }));
     }
-  }, [initialDevice, prefill]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialDevice, prefillKey]);
 
   const validateClientSide = (): string | null => {
     if (!form.device_name.trim()) return 'Device Name is required.';

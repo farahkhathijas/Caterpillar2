@@ -21,6 +21,7 @@ interface MonitoringContextValue {
   alerts: AlertItem[];
   wsConnected: boolean;
   monitoringRunning: boolean;
+  lastCycleAt: string | null;
   globalSearch: string;
   setGlobalSearch: (q: string) => void;
   discoveryProgress: DiscoveryProgressState | null;
@@ -88,7 +89,11 @@ export const MonitoringProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const data = msg.data as { running: boolean };
         setMonitoringRunning(data.running);
       } else if (msg.type === 'discovery_progress') {
-        setDiscoveryProgress(msg.data as DiscoveryProgressState);
+        const prog = msg.data as DiscoveryProgressState;
+        setDiscoveryProgress(prog);
+        if (['completed', 'stopped', 'failed'].includes(prog.status)) {
+          void refreshAll();
+        }
       } else if (msg.type === 'device_updates') {
         // Refresh full dashboard & devices cleanly on live monitoring tick
         void refreshAll();
@@ -142,6 +147,7 @@ export const MonitoringProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         alerts,
         wsConnected,
         monitoringRunning,
+        lastCycleAt: dashboard?.monitoring?.last_cycle_at ?? null,
         globalSearch,
         setGlobalSearch,
         discoveryProgress,

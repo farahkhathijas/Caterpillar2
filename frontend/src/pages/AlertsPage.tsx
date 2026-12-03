@@ -9,6 +9,7 @@ export const AlertsPage: React.FC = () => {
   const { alerts, refreshAll } = useMonitoring();
   const [severityFilter, setSeverityFilter] = useState<string>('all');
   const [activeOnly, setActiveOnly] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const filtered = alerts.filter((a) => {
     if (activeOnly && !a.is_active) return false;
@@ -17,13 +18,23 @@ export const AlertsPage: React.FC = () => {
   });
 
   const handleAcknowledge = async (id: number) => {
-    await api.acknowledgeAlert(id);
-    await refreshAll();
+    setErrorMsg(null);
+    try {
+      await api.acknowledgeAlert(id);
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to acknowledge alert.');
+    }
   };
 
   const handleAcknowledgeAll = async () => {
-    await api.acknowledgeAllAlerts();
-    await refreshAll();
+    setErrorMsg(null);
+    try {
+      await api.acknowledgeAllAlerts();
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to acknowledge alerts.');
+    }
   };
 
   return (
@@ -44,6 +55,12 @@ export const AlertsPage: React.FC = () => {
           Acknowledge All
         </button>
       </div>
+
+      {errorMsg && (
+        <div className="p-3 rounded-lg bg-[#EF4444]/15 border border-[#EF4444]/40 text-xs text-[#FCA5A5]">
+          {errorMsg}
+        </div>
+      )}
 
       <div className="industrial-card p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap gap-2">

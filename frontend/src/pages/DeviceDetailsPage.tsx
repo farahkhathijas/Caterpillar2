@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Edit2,
   Radio,
+  RefreshCw,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
@@ -91,6 +92,22 @@ export const DeviceDetailsPage: React.FC = () => {
     }
   };
 
+  const handleRefreshMetadata = async () => {
+    if (!device) return;
+    try {
+      const res = await api.discoverDeviceMetadata(device.id);
+      setActionMsg(
+        res.updated_fields.length > 0
+          ? `Updated metadata: ${res.updated_fields.join(', ')}`
+          : 'Discovery checked; device metadata is already up to date.'
+      );
+      await loadDetail();
+      await refreshAll();
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : 'Metadata refresh failed');
+    }
+  };
+
   const handleUpdate = async (payload: DeviceCreatePayload) => {
     if (!device) return;
     await api.updateDevice(device.id, payload);
@@ -160,6 +177,13 @@ export const DeviceDetailsPage: React.FC = () => {
           >
             <Radio className="w-3.5 h-3.5 text-[#FFCC00]" />
             Ping Now
+          </button>
+          <button
+            onClick={() => void handleRefreshMetadata()}
+            className="industrial-btn-secondary px-3 py-2 text-xs inline-flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-[#FFCC00]" />
+            Refresh Metadata
           </button>
           {device.snmp_enabled && (
             <button
@@ -240,7 +264,7 @@ export const DeviceDetailsPage: React.FC = () => {
           {st?.sys_descr && (
             <div className="mt-3 p-3 rounded-lg bg-[#181818] border border-[#2A2A2A] text-xs">
               <span className="text-[#737373] uppercase text-[10px] block mb-1">
-                SNMPv3 System Description
+                System / Hardware Description
               </span>
               <p className="text-[#D4D4D4] font-mono">{st.sys_descr}</p>
             </div>

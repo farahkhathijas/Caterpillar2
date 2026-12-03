@@ -56,6 +56,7 @@ export interface DeviceCreatePayload {
   location?: string | null;
   department?: string | null;
   description?: string | null;
+  sys_descr?: string | null;
   monitoring_enabled: boolean;
   discovery_source?: string;
   snmp_enabled: boolean;
@@ -100,15 +101,18 @@ export interface AlertItem {
 export interface DiscoveredHost {
   ip_address: string;
   mac_address: string | null;
+  mac_type?: 'ieee' | 'randomized' | 'unknown' | string | null;
   hostname: string | null;
   manufacturer: string | null;
   model_number: string | null;
   serial_number: string | null;
   sys_descr: string | null;
+  network_role?: string | null;
   uptime_seconds: number | null;
   response_time_ms: number | null;
   discovery_methods: string[];
   snmp_status: string | null;
+  wmi_status?: string | null;
   already_registered: boolean;
   registered_device_id: number | null;
   discovered_at: string;
@@ -155,6 +159,7 @@ export interface DashboardSummary {
   };
   trends: Array<{
     time: string;
+    recorded_at?: string;
     online: number;
     offline: number;
     avg_latency_ms: number;
@@ -173,6 +178,18 @@ export interface DashboardSummary {
   }>;
   recent_alerts: AlertItem[];
   server_time: string;
+}
+
+export interface PingCycleSummary {
+  completed: boolean;
+  interval_seconds: number;
+  checked_devices: number;
+  online_devices: number;
+  offline_devices: number;
+  warning_devices: number;
+  unknown_devices: number;
+  avg_ping_ms: number | null;
+  last_cycle_at: string | null;
 }
 
 export interface SystemSettings {

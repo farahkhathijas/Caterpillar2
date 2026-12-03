@@ -18,6 +18,7 @@ export const InventoryPage: React.FC = () => {
   const [editingDevice, setEditingDevice] = useState<Device | null>(null);
   const [deletingDevice, setDeletingDevice] = useState<Device | null>(null);
   const [pingingId, setPingingId] = useState<number | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     const q = globalSearch.trim().toLowerCase();
@@ -28,9 +29,11 @@ export const InventoryPage: React.FC = () => {
       return (
         d.device_name.toLowerCase().includes(q) ||
         d.ip_address.toLowerCase().includes(q) ||
+        (d.hostname || '').toLowerCase().includes(q) ||
         (d.mac_address || '').toLowerCase().includes(q) ||
         (d.asset_id || '').toLowerCase().includes(q) ||
         (d.manufacturer || '').toLowerCase().includes(q) ||
+        (d.model_number || '').toLowerCase().includes(q) ||
         (d.location || '').toLowerCase().includes(q)
       );
     });
@@ -52,9 +55,12 @@ export const InventoryPage: React.FC = () => {
 
   const handlePingNow = async (id: number) => {
     setPingingId(id);
+    setActionError(null);
     try {
       await api.pingDeviceNow(id);
       await refreshAll();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Ping request failed.');
     } finally {
       setPingingId(null);
     }
@@ -79,6 +85,11 @@ export const InventoryPage: React.FC = () => {
       </div>
 
       {/* Filters */}
+      {actionError && (
+        <div className="p-3 rounded-lg bg-[#EF4444]/15 border border-[#EF4444]/40 text-xs text-[#FCA5A5]">
+          {actionError}
+        </div>
+      )}
       <div className="industrial-card p-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
         <input
           type="text"
@@ -146,7 +157,12 @@ export const InventoryPage: React.FC = () => {
                       {formatValueOrNA(dev.asset_id)}
                     </td>
                     <td className="px-4 py-3 text-[#A3A3A3]">{dev.device_type}</td>
-                    <td className="px-4 py-3 font-mono text-white">{dev.ip_address}</td>
+                    <td className="px-4 py-3 font-mono text-white">
+                      <div>{dev.ip_address}</div>
+                      {dev.hostname && (
+                        <div className="text-[11px] text-[#A3A3A3]">{dev.hostname}</div>
+                      )}
+                    </td>
                     <td className="px-4 py-3 font-mono text-[#A3A3A3]">
                       {formatValueOrNA(dev.mac_address)}
                     </td>
@@ -155,6 +171,11 @@ export const InventoryPage: React.FC = () => {
                       <div className="text-[11px] text-[#737373]">
                         {formatValueOrNA(dev.model_number)}
                       </div>
+                      {dev.serial_number && (
+                        <div className="text-[10px] font-mono text-[#737373]">
+                          S/N: {dev.serial_number}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-mono text-white">
                       {dev.status_record?.response_time_ms != null

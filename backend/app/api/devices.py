@@ -1,3 +1,4 @@
+import ipaddress
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -16,6 +17,13 @@ from app.schemas.device import (
     DeviceOut,
     DeviceStatusOut,
     DeviceUpdate,
+)
+from app.services.arp_wmi_service import get_local_host_context, read_arp_table
+from app.services.discovery_engine import (
+    _build_host_entry,
+    enrich_host_entry,
+    is_wmi_enabled,
+    sync_discovered_metadata_to_device,
 )
 from app.services.monitoring_engine import monitoring_engine
 from app.services.oui_lookup import lookup_mac_vendor
@@ -166,13 +174,12 @@ def list_devices(
     return serialized
 
 
-@router.post("", response_model=DeviceOut, status_code=status.HTTP_201_CREATED)
-def register_device(
+def create_device_record(
+    db: Session,
     payload: DeviceCreate,
-    background_tasks: BackgroundTasks,
-    operator: str = Depends(require_operator),
-    db: Session = Depends(get_db),
-):
+    operator: str = "operator",
+) -> Device:
+    """Validate uniqueness, resolve OUI fallback, and create Device + initial Status/History rows."""
     _check_duplicates(db, payload.ip_address, payload.mac_address, payload.asset_id)
 
     manufacturer = payload.manufacturer
@@ -210,7 +217,14 @@ def register_device(
     db.add(device)
     db.flush()
 
-    db.add(DeviceStatus(device_id=device.id, status="unknown"))
+    db.add(
+        DeviceStatus(
+            device_id=device.id,
+            status="unknown",
+            sys_descr=payload.sys_descr or payload.description,
+            sys_name=payload.hostname,
+        )
+    )
     db.add(
         DeviceHistory(
             device_id=device.id,
@@ -220,6 +234,17 @@ def register_device(
             details=f"Registered via {payload.discovery_source} by {operator}",
         )
     )
+    return device
+
+
+@router.post("", response_model=DeviceOut, status_code=status.HTTP_201_CREATED)
+def register_device(
+    payload: DeviceCreate,
+    background_tasks: BackgroundTasks,
+    operator: str = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
+    device = create_device_record(db, payload, operator=operator)
     db.commit()
     db.refresh(device)
 
@@ -319,7 +344,7 @@ async def ping_device_now(
         raise HTTPException(status_code=404, detail="Device not found.")
     ping_res = await ping_host(device.ip_address, timeout_seconds=2.0)
     payload = monitoring_engine.apply_check_result(
-        db=db, device_id=device.id, ping_res=ping_res
+        db=db, device_id=device.id, ping_res=ping_res, force_sample=True
     )
     db.commit()
     if payload:
@@ -395,6 +420,67 @@ async def poll_device_snmp(
         "model_number": snmp_res.model_number,
         "serial_number": snmp_res.serial_number,
         "error": snmp_res.error,
+    }
+
+
+@router.post("/{device_id}/discover")
+async def refresh_device_metadata(
+    device_id: int,
+    _operator: str = Depends(require_operator),
+    db: Session = Depends(get_db),
+):
+    """Run live agentless enrichment on a registered device and update missing metadata."""
+    device = (
+        db.query(Device)
+        .options(joinedload(Device.status_record))
+        .filter(Device.id == device_id)
+        .first()
+    )
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found.")
+
+    ping_res = await ping_host(device.ip_address, timeout_seconds=1.5)
+    arp_table = await read_arp_table()
+    local_ctx = await get_local_host_context()
+    mac = device.mac_address or arp_table.get(device.ip_address)
+    entry = _build_host_entry(
+        device.ip_address,
+        method="ICMP" if ping_res.reachable else "ARP",
+        mac_address=mac,
+        response_time_ms=ping_res.response_time_ms,
+    )
+    try:
+        is_lb = ipaddress.ip_address(device.ip_address).is_loopback
+    except ValueError:
+        is_lb = False
+
+    snmp_cfg = {
+        "snmp_port": device.snmp_port or 161,
+        "snmp_username": device.snmp_username if device.snmp_enabled else None,
+        "snmp_auth_protocol": device.snmp_auth_protocol,
+        "snmp_auth_password": decrypt_secret(device.snmp_auth_password_enc) if device.snmp_enabled else None,
+        "snmp_priv_protocol": device.snmp_priv_protocol,
+        "snmp_priv_password": decrypt_secret(device.snmp_priv_password_enc) if device.snmp_enabled else None,
+    }
+    wmi_allowed = is_wmi_enabled(db)
+    await enrich_host_entry(
+        entry,
+        local_ctx,
+        {},
+        use_snmp=device.snmp_enabled,
+        use_wmi=wmi_allowed,
+        wmi_allowed=wmi_allowed,
+        use_http_probe=not is_lb,
+        is_loopback=is_lb,
+        snmp_config=snmp_cfg,
+    )
+    updated_fields = sync_discovered_metadata_to_device(db, device, entry, overwrite=False)
+    db.commit()
+    db.refresh(device)
+    return {
+        "device": _serialize_device(device),
+        "updated_fields": updated_fields,
+        "discovered": entry,
     }
 
 

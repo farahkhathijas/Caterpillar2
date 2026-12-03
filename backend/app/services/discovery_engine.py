@@ -9,12 +9,19 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 import app.db.session as db_session_module
-from app.db.models import Alert, Device, DiscoveryLog, SystemSetting
+from app.db.models import Alert, Device, DeviceHistory, DeviceStatus, DiscoveryLog, SystemSetting
 from app.schemas.discovery import DiscoveryStartRequest
-from app.services.arp_wmi_service import query_wmi_host, read_arp_table, resolve_hostname
-from app.services.oui_lookup import lookup_mac_vendor
+from app.services.arp_wmi_service import (
+    discover_ssdp_hosts,
+    get_local_host_context,
+    probe_http_tls_metadata,
+    query_wmi_host,
+    read_arp_table,
+    resolve_host_identity,
+)
+from app.services.oui_lookup import is_locally_administered_mac, lookup_mac_vendor
 from app.services.ping_service import ping_host
-from app.services.snmp_service import query_snmpv3
+from app.services.snmp_service import query_snmp_v2c, query_snmpv3
 from app.services.ws_manager import ws_manager
 
 logger = logging.getLogger(__name__)
@@ -50,6 +57,248 @@ def is_cidr_authorized(target_cidr: str, authorized_cidrs: List[str]) -> bool:
         except ValueError:
             continue
     return False
+
+
+def _append_method(entry: dict, method: str) -> None:
+    if method and method not in entry["discovery_methods"]:
+        entry["discovery_methods"].append(method)
+
+
+def _set_if_missing(entry: dict, key: str, value: Optional[str]) -> None:
+    if value and not entry.get(key):
+        entry[key] = value
+
+
+def _build_host_entry(
+    ip_str: str,
+    method: str,
+    mac_address: Optional[str] = None,
+    response_time_ms: Optional[float] = None,
+) -> dict:
+    return {
+        "ip_address": ip_str,
+        "mac_address": mac_address,
+        "mac_type": None,
+        "hostname": None,
+        "manufacturer": None,
+        "model_number": None,
+        "serial_number": None,
+        "sys_descr": None,
+        "network_role": None,
+        "uptime_seconds": None,
+        "response_time_ms": response_time_ms,
+        "discovery_methods": [method],
+        "snmp_status": None,
+        "wmi_status": None,
+        "discovered_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _classify_mac(entry: dict) -> None:
+    mac = entry.get("mac_address")
+    if not mac:
+        entry["mac_type"] = "unknown"
+        return
+    if is_locally_administered_mac(mac):
+        entry["mac_type"] = "randomized"
+    else:
+        entry["mac_type"] = "ieee"
+    if not entry.get("manufacturer"):
+        vendor = lookup_mac_vendor(mac)
+        if vendor:
+            entry["manufacturer"] = vendor
+
+
+async def enrich_host_entry(
+    entry: dict,
+    local_ctx: dict,
+    ssdp_map: dict,
+    *,
+    use_snmp: bool = False,
+    use_wmi: bool = False,
+    wmi_allowed: bool = False,
+    use_http_probe: bool = True,
+    is_loopback: bool = False,
+    snmp_config: Optional[dict] = None,
+) -> dict:
+    """Enrich a discovered host dict with local interface/CIM, OUI, DNS/mDNS/LLMNR/NetBIOS, UPnP, SNMP, WMI, and HTTP/TLS metadata."""
+    ip_str = entry["ip_address"]
+    local_ips_map = local_ctx.get("local_ips", {})
+    gateways = local_ctx.get("gateways", set())
+    dns_servers = local_ctx.get("dns_servers", set())
+
+    # 1. Local host identification (for the machine running this server)
+    local_info = local_ips_map.get(ip_str)
+    if local_info:
+        _append_method(entry, "Local")
+        entry["network_role"] = "Local Host"
+        _set_if_missing(entry, "mac_address", local_info.get("mac_address"))
+        _set_if_missing(entry, "hostname", local_info.get("hostname"))
+        _set_if_missing(entry, "manufacturer", local_info.get("manufacturer"))
+        _set_if_missing(entry, "model_number", local_info.get("model_number"))
+        _set_if_missing(entry, "serial_number", local_info.get("serial_number"))
+        _set_if_missing(entry, "sys_descr", local_info.get("sys_descr"))
+
+    # 2. Gateway / DNS server role tagging
+    if not entry.get("network_role"):
+        is_gw = ip_str in gateways
+        is_dns = ip_str in dns_servers
+        if is_gw and is_dns:
+            entry["network_role"] = "Default Gateway / DNS"
+        elif is_gw:
+            entry["network_role"] = "Default Gateway"
+        elif is_dns:
+            entry["network_role"] = "DNS Server"
+
+    # 3. Classify MAC and resolve IEEE OUI manufacturer
+    _classify_mac(entry)
+
+    # 4. Multi-protocol hostname resolution (Reverse DNS, mDNS, LLMNR, NetBIOS)
+    if not entry.get("hostname"):
+        id_info = await resolve_host_identity(ip_str)
+        if id_info.get("hostname"):
+            entry["hostname"] = id_info["hostname"]
+        for m in id_info.get("methods", []):
+            _append_method(entry, m)
+
+    # 5. UPnP / SSDP metadata
+    ssdp_info = ssdp_map.get(ip_str)
+    if ssdp_info:
+        _append_method(entry, "UPnP")
+        _set_if_missing(entry, "manufacturer", ssdp_info.get("manufacturer"))
+        _set_if_missing(entry, "model_number", ssdp_info.get("model_number"))
+        _set_if_missing(entry, "serial_number", ssdp_info.get("serial_number"))
+        _set_if_missing(entry, "hostname", ssdp_info.get("friendly_name"))
+        _set_if_missing(entry, "sys_descr", ssdp_info.get("device_type"))
+
+    # 6. SNMP (v3 when username is provided, or read-only v2c community fallback)
+    if use_snmp:
+        cfg = snmp_config or {}
+        if cfg.get("snmp_username"):
+            snmp_res = await query_snmpv3(
+                ip_str,
+                port=cfg.get("snmp_port", 161),
+                username=cfg["snmp_username"],
+                auth_protocol=cfg.get("snmp_auth_protocol", "SHA"),
+                auth_password=cfg.get("snmp_auth_password"),
+                priv_protocol=cfg.get("snmp_priv_protocol", "AES"),
+                priv_password=cfg.get("snmp_priv_password"),
+                timeout=1.5,
+            )
+            snmp_label = "SNMPv3"
+        else:
+            snmp_res = await query_snmp_v2c(
+                ip_str,
+                port=cfg.get("snmp_port", 161),
+                community=cfg.get("snmp_community") or "public",
+                timeout=1.5,
+            )
+            snmp_label = "SNMPv2c"
+
+        if snmp_res.success:
+            _append_method(entry, snmp_label)
+            entry["snmp_status"] = "ok"
+            _set_if_missing(entry, "sys_descr", snmp_res.sys_descr)
+            if snmp_res.uptime_seconds is not None and entry.get("uptime_seconds") is None:
+                entry["uptime_seconds"] = snmp_res.uptime_seconds
+            _set_if_missing(entry, "hostname", snmp_res.sys_name)
+            if snmp_res.manufacturer:
+                entry["manufacturer"] = snmp_res.manufacturer
+            if snmp_res.model_number:
+                entry["model_number"] = snmp_res.model_number
+            if snmp_res.serial_number:
+                entry["serial_number"] = snmp_res.serial_number
+        else:
+            entry["snmp_status"] = snmp_res.error
+
+    # 7. Windows WMI/CIM discovery
+    if use_wmi:
+        if wmi_allowed:
+            wmi_info = await query_wmi_host(ip_str, local_ips=set(local_ips_map.keys()))
+            if wmi_info:
+                _append_method(entry, "WMI")
+                entry["wmi_status"] = "ok"
+                _set_if_missing(entry, "mac_address", wmi_info.get("mac_address"))
+                _set_if_missing(entry, "manufacturer", wmi_info.get("manufacturer"))
+                _set_if_missing(entry, "model_number", wmi_info.get("model_number"))
+                _set_if_missing(entry, "serial_number", wmi_info.get("serial_number"))
+                _set_if_missing(entry, "hostname", wmi_info.get("hostname"))
+                _set_if_missing(entry, "sys_descr", wmi_info.get("sys_descr"))
+            else:
+                entry["wmi_status"] = "unavailable"
+        else:
+            entry["wmi_status"] = "disabled_in_settings"
+
+    # 8. Non-intrusive HTTP/TLS management banner probe (skipped on loopback tests)
+    if use_http_probe and not is_loopback:
+        http_info = await probe_http_tls_metadata(ip_str, timeout=0.7)
+        if http_info:
+            _append_method(entry, "HTTP/TLS")
+            _set_if_missing(entry, "manufacturer", http_info.get("manufacturer"))
+            _set_if_missing(entry, "hostname", http_info.get("hostname"))
+            _set_if_missing(entry, "sys_descr", http_info.get("sys_descr"))
+
+    # Re-classify MAC in case WMI supplied a previously missing MAC address
+    _classify_mac(entry)
+    return entry
+
+
+def sync_discovered_metadata_to_device(
+    db: Session,
+    device: Device,
+    entry: dict,
+    *,
+    overwrite: bool = False,
+) -> list[str]:
+    """
+    Update a registered Device and its DeviceStatus with discovered host metadata.
+    Returns list of updated field names.
+    """
+    updated_fields: list[str] = []
+    device.last_discovery_time = datetime.now(timezone.utc)
+
+    # Check MAC uniqueness before assigning if missing or overwritten
+    new_mac = entry.get("mac_address")
+    if new_mac and (overwrite or not device.mac_address) and device.mac_address != new_mac:
+        conflict = (
+            db.query(Device)
+            .filter(Device.mac_address == new_mac, Device.id != device.id)
+            .first()
+        )
+        if not conflict:
+            device.mac_address = new_mac
+            updated_fields.append("mac_address")
+
+    for field in ("hostname", "manufacturer", "model_number", "serial_number"):
+        val = entry.get(field)
+        if val and (overwrite or not getattr(device, field)) and getattr(device, field) != val:
+            setattr(device, field, val)
+            updated_fields.append(field)
+
+    status_rec = device.status_record or (
+        db.query(DeviceStatus).filter(DeviceStatus.device_id == device.id).first()
+    )
+    if status_rec:
+        if entry.get("sys_descr") and (overwrite or not status_rec.sys_descr):
+            if status_rec.sys_descr != entry["sys_descr"]:
+                status_rec.sys_descr = entry["sys_descr"]
+                updated_fields.append("sys_descr")
+        if entry.get("hostname") and (overwrite or not status_rec.sys_name):
+            if status_rec.sys_name != entry["hostname"]:
+                status_rec.sys_name = entry["hostname"]
+                updated_fields.append("sys_name")
+        if entry.get("uptime_seconds") is not None:
+            status_rec.uptime_seconds = entry["uptime_seconds"]
+
+    if updated_fields:
+        db.add(
+            DeviceHistory(
+                device_id=device.id,
+                event_type="discovery_sync",
+                details=f"Discovery updated fields: {', '.join(updated_fields)}",
+            )
+        )
+    return updated_fields
 
 
 class DiscoveryEngine:
@@ -110,8 +359,10 @@ class DiscoveryEngine:
             methods.append("ARP")
         if req.use_icmp:
             methods.append("ICMP")
+        if req.use_ssdp and not network.is_loopback:
+            methods.append("UPnP")
         if req.use_snmp:
-            methods.append("SNMPv3")
+            methods.append("SNMPv3" if req.snmp_username else "SNMPv2c")
         wmi_allowed = is_wmi_enabled(db)
         if req.use_wmi and wmi_allowed:
             methods.append("WMI")
@@ -136,7 +387,7 @@ class DiscoveryEngine:
         self._stop_event = asyncio.Event()
         self._active_scan_id = scan_id
         self._current_task = asyncio.create_task(
-            self._run_scan(scan_id, network, req, methods)
+            self._run_scan(scan_id, network, req, wmi_allowed)
         )
         return log_entry
 
@@ -151,7 +402,7 @@ class DiscoveryEngine:
         scan_id: str,
         network: ipaddress.IPv4Network,
         req: DiscoveryStartRequest,
-        methods: List[str],
+        wmi_allowed: bool,
     ) -> None:
         db = db_session_module.SessionLocal()
         try:
@@ -173,6 +424,18 @@ class DiscoveryEngine:
                 },
             )
 
+            # Gather local interface context & UPnP/SSDP in parallel with ICMP sweep
+            local_ctx_task = (
+                asyncio.create_task(get_local_host_context())
+                if not network.is_loopback
+                else None
+            )
+            ssdp_task = (
+                asyncio.create_task(discover_ssdp_hosts(network, timeout=1.6))
+                if (req.use_ssdp and not network.is_loopback)
+                else None
+            )
+
             # Step 1: ICMP sweep (also populates local OS ARP cache for reachable local-link hosts)
             if req.use_icmp:
                 async def _probe_icmp(ip_obj: ipaddress.IPv4Address) -> None:
@@ -186,20 +449,11 @@ class DiscoveryEngine:
                         res = await ping_host(ip_str, timeout_seconds=1.2)
                         scanned_count += 1
                         if res.reachable:
-                            discovered_map[ip_str] = {
-                                "ip_address": ip_str,
-                                "mac_address": None,
-                                "hostname": None,
-                                "manufacturer": None,
-                                "model_number": None,
-                                "serial_number": None,
-                                "sys_descr": None,
-                                "uptime_seconds": None,
-                                "response_time_ms": res.response_time_ms,
-                                "discovery_methods": ["ICMP"],
-                                "snmp_status": None,
-                                "discovered_at": datetime.now(timezone.utc).isoformat(),
-                            }
+                            discovered_map[ip_str] = _build_host_entry(
+                                ip_str,
+                                method="ICMP",
+                                response_time_ms=res.response_time_ms,
+                            )
                         if scanned_count % 16 == 0 or scanned_count == total_hosts:
                             await ws_manager.broadcast(
                                 "discovery_progress",
@@ -218,6 +472,12 @@ class DiscoveryEngine:
                 scanned_count = total_hosts
 
             stopped = bool(self._stop_event and self._stop_event.is_set())
+            local_ctx = (
+                (await local_ctx_task)
+                if local_ctx_task
+                else {"local_ips": {}, "gateways": set(), "dns_servers": set()}
+            )
+            ssdp_map = (await ssdp_task) if ssdp_task else {}
 
             # Step 2: ARP cache correlation
             if req.use_arp and not stopped:
@@ -229,82 +489,53 @@ class DiscoveryEngine:
                     except ValueError:
                         continue
                     if ip_str not in discovered_map:
-                        discovered_map[ip_str] = {
-                            "ip_address": ip_str,
-                            "mac_address": mac,
-                            "hostname": None,
-                            "manufacturer": None,
-                            "model_number": None,
-                            "serial_number": None,
-                            "sys_descr": None,
-                            "uptime_seconds": None,
-                            "response_time_ms": None,
-                            "discovery_methods": ["ARP"],
-                            "snmp_status": None,
-                            "discovered_at": datetime.now(timezone.utc).isoformat(),
-                        }
+                        discovered_map[ip_str] = _build_host_entry(
+                            ip_str, method="ARP", mac_address=mac
+                        )
                     else:
                         discovered_map[ip_str]["mac_address"] = mac
-                        if "ARP" not in discovered_map[ip_str]["discovery_methods"]:
-                            discovered_map[ip_str]["discovery_methods"].append("ARP")
+                        _append_method(discovered_map[ip_str], "ARP")
 
-            # Step 3: Enrich discovered hosts with OUI manufacturer, DNS hostname, optional SNMPv3, optional WMI
-            async def _enrich_host(host_entry: dict) -> None:
+            # Also include any SSDP respondents on the subnet that did not reply to ICMP/ARP
+            if ssdp_map and not stopped:
+                for ip_str in ssdp_map:
+                    if ip_str not in discovered_map:
+                        discovered_map[ip_str] = _build_host_entry(ip_str, method="UPnP")
+
+            # Step 3: Enrich discovered hosts with local NIC/CIM, OUI, DNS/mDNS/LLMNR/NetBIOS, UPnP, SNMP, WMI, HTTP/TLS
+            enrich_sem = asyncio.Semaphore(16)
+            snmp_cfg = {
+                "snmp_port": req.snmp_port,
+                "snmp_username": req.snmp_username,
+                "snmp_community": req.snmp_community,
+                "snmp_auth_protocol": req.snmp_auth_protocol,
+                "snmp_auth_password": req.snmp_auth_password,
+                "snmp_priv_protocol": req.snmp_priv_protocol,
+                "snmp_priv_password": req.snmp_priv_password,
+            }
+
+            async def _enrich(entry: dict) -> None:
                 if self._stop_event and self._stop_event.is_set():
                     return
-                ip_str = host_entry["ip_address"]
-                mac = host_entry.get("mac_address")
-                if mac:
-                    host_entry["manufacturer"] = lookup_mac_vendor(mac)
-
-                hostname = await resolve_hostname(ip_str)
-                if hostname:
-                    host_entry["hostname"] = hostname
-
-                if req.use_snmp and req.snmp_username:
-                    snmp_res = await query_snmpv3(
-                        ip_str,
-                        port=req.snmp_port,
-                        username=req.snmp_username,
-                        auth_protocol=req.snmp_auth_protocol,
-                        auth_password=req.snmp_auth_password,
-                        priv_protocol=req.snmp_priv_protocol,
-                        priv_password=req.snmp_priv_password,
-                        timeout=1.5,
+                async with enrich_sem:
+                    if self._stop_event and self._stop_event.is_set():
+                        return
+                    await enrich_host_entry(
+                        entry,
+                        local_ctx,
+                        ssdp_map,
+                        use_snmp=req.use_snmp,
+                        use_wmi=req.use_wmi,
+                        wmi_allowed=wmi_allowed,
+                        use_http_probe=req.use_http_probe,
+                        is_loopback=network.is_loopback,
+                        snmp_config=snmp_cfg,
                     )
-                    if snmp_res.success:
-                        host_entry["discovery_methods"].append("SNMPv3")
-                        host_entry["snmp_status"] = "ok"
-                        host_entry["sys_descr"] = snmp_res.sys_descr
-                        host_entry["uptime_seconds"] = snmp_res.uptime_seconds
-                        if snmp_res.sys_name and not host_entry["hostname"]:
-                            host_entry["hostname"] = snmp_res.sys_name
-                        if snmp_res.manufacturer:
-                            host_entry["manufacturer"] = snmp_res.manufacturer
-                        if snmp_res.model_number:
-                            host_entry["model_number"] = snmp_res.model_number
-                        if snmp_res.serial_number:
-                            host_entry["serial_number"] = snmp_res.serial_number
-                    else:
-                        host_entry["snmp_status"] = snmp_res.error
-
-                if req.use_wmi and is_wmi_enabled(db):
-                    wmi_info = await query_wmi_host(ip_str)
-                    if wmi_info:
-                        host_entry["discovery_methods"].append("WMI")
-                        if wmi_info.get("manufacturer") and not host_entry["manufacturer"]:
-                            host_entry["manufacturer"] = wmi_info["manufacturer"]
-                        if wmi_info.get("model_number") and not host_entry["model_number"]:
-                            host_entry["model_number"] = wmi_info["model_number"]
-                        if wmi_info.get("serial_number") and not host_entry["serial_number"]:
-                            host_entry["serial_number"] = wmi_info["serial_number"]
-                        if wmi_info.get("hostname") and not host_entry["hostname"]:
-                            host_entry["hostname"] = wmi_info["hostname"]
 
             if not stopped and discovered_map:
-                await asyncio.gather(*[_enrich_host(entry) for entry in discovered_map.values()])
+                await asyncio.gather(*[_enrich(entry) for entry in discovered_map.values()])
 
-            # Step 4: Match against existing registered devices to avoid duplicates
+            # Step 4: Match against registered devices and sync discovered metadata
             registered_devices = db.query(Device).all()
             ip_to_dev = {d.ip_address: d for d in registered_devices}
             mac_to_dev = {d.mac_address: d for d in registered_devices if d.mac_address}
@@ -321,7 +552,7 @@ class DiscoveryEngine:
                 entry["already_registered"] = matched is not None
                 entry["registered_device_id"] = matched.id if matched else None
                 if matched:
-                    matched.last_discovery_time = datetime.now(timezone.utc)
+                    sync_discovered_metadata_to_device(db, matched, entry, overwrite=False)
                 else:
                     new_count += 1
                 ordered_results.append(entry)

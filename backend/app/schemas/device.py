@@ -93,6 +93,12 @@ class DeviceBase(BaseModel):
 class DeviceCreate(DeviceBase):
     snmp_auth_password: Optional[str] = Field(default=None, max_length=128)
     snmp_priv_password: Optional[str] = Field(default=None, max_length=128)
+    sys_descr: Optional[str] = Field(default=None, max_length=2000)
+
+    @field_validator("sys_descr")
+    @classmethod
+    def sanitize_sys_descr(cls, v: Optional[str]) -> Optional[str]:
+        return clean_optional_str(v)
 
 
 class DeviceUpdate(BaseModel):
@@ -132,6 +138,21 @@ class DeviceUpdate(BaseModel):
     @classmethod
     def validate_mac(cls, v: Optional[str]) -> Optional[str]:
         return normalize_mac(v)
+
+    @field_validator(
+        "asset_id",
+        "manufacturer",
+        "model_number",
+        "serial_number",
+        "hostname",
+        "location",
+        "department",
+        "description",
+        "snmp_username",
+    )
+    @classmethod
+    def sanitize_optional(cls, v: Optional[str]) -> Optional[str]:
+        return clean_optional_str(v)
 
 
 class DeviceStatusOut(BaseModel):

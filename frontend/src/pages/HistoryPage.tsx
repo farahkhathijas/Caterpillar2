@@ -14,18 +14,22 @@ export const HistoryPage: React.FC = () => {
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
   const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadHistory = async () => {
     setLoading(true);
+    setErrorMsg(null);
     try {
       const data = await api.getMonitoringHistory({
         device_id: deviceId ? Number(deviceId) : undefined,
         event_type: eventType || undefined,
-        start_date: startDate ? new Date(startDate).toISOString() : undefined,
+        start_date: startDate ? new Date(`${startDate}T00:00:00`).toISOString() : undefined,
         end_date: endDate ? new Date(`${endDate}T23:59:59`).toISOString() : undefined,
         limit: 250,
       });
       setRows(data);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load history.');
     } finally {
       setLoading(false);
     }
@@ -43,6 +47,12 @@ export const HistoryPage: React.FC = () => {
           Audit log of state transitions, response time samples, registrations, and interruptions.
         </p>
       </div>
+
+      {errorMsg && (
+        <div className="p-3 rounded-lg bg-[#EF4444]/15 border border-[#EF4444]/40 text-xs text-[#FCA5A5]">
+          {errorMsg}
+        </div>
+      )}
 
       {/* Filters */}
       <div className="industrial-card p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -74,6 +84,7 @@ export const HistoryPage: React.FC = () => {
             <option value="ping_sample">Ping Sample</option>
             <option value="registered">Registered</option>
             <option value="updated">Updated</option>
+            <option value="discovery_sync">Discovery Sync</option>
             <option value="snmp_poll">SNMPv3 Poll</option>
             <option value="monitoring_error">Monitoring Error</option>
           </select>

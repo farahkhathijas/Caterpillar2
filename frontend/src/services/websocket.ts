@@ -10,58 +10,73 @@ type Listener = (msg: WsMessage) => void;
 class MonitoringWebSocket {
   private ws: WebSocket | null = null;
   private listeners = new Set<Listener>();
+  private connectTimer: number | null = null;
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private shouldReconnect = true;
 
   connect(): void {
     this.shouldReconnect = true;
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
+    if (this.connectTimer) window.clearTimeout(this.connectTimer);
 
-    const url = getWebSocketUrl();
-    try {
-      this.ws = new WebSocket(url);
-    } catch {
-      this.scheduleReconnect();
-      return;
-    }
+    // Brief defer avoids StrictMode mount/unmount aborting an in-flight WS handshake
+    this.connectTimer = window.setTimeout(() => {
+      this.connectTimer = null;
+      if (!this.shouldReconnect) return;
 
-    this.ws.onopen = () => {
-      this.notify({ type: 'ws_state', data: { connected: true } });
-      if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = window.setInterval(() => {
-        if (this.ws?.readyState === WebSocket.OPEN) {
-          this.ws.send('ping');
-        }
-      }, 20000);
-    };
-
-    this.ws.onmessage = (event) => {
+      const url = getWebSocketUrl();
       try {
-        const parsed = JSON.parse(event.data) as WsMessage;
-        this.notify(parsed);
+        this.ws = new WebSocket(url);
       } catch {
-        // ignore malformed frames
-      }
-    };
-
-    this.ws.onclose = () => {
-      this.notify({ type: 'ws_state', data: { connected: false } });
-      if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
-      if (this.shouldReconnect) {
         this.scheduleReconnect();
+        return;
       }
-    };
 
-    this.ws.onerror = () => {
-      this.ws?.close();
-    };
+      this.ws.onopen = () => {
+        this.notify({ type: 'ws_state', data: { connected: true } });
+        if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = window.setInterval(() => {
+          if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send('ping');
+          }
+        }, 20000);
+      };
+
+      this.ws.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(event.data) as WsMessage;
+          this.notify(parsed);
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      this.ws.onclose = () => {
+        this.notify({ type: 'ws_state', data: { connected: false } });
+        if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
+        if (this.shouldReconnect) {
+          this.scheduleReconnect();
+        }
+      };
+
+      this.ws.onerror = () => {
+        this.ws?.close();
+      };
+    }, 60);
   }
 
   disconnect(): void {
     this.shouldReconnect = false;
+    if (this.connectTimer) {
+      window.clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
     if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
     if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
     this.ws?.close();

@@ -42,15 +42,10 @@ async def stop_monitoring(_operator: str = Depends(require_operator)):
 
 @router.post("/run-once")
 async def trigger_single_cycle(_operator: str = Depends(require_operator)):
-    interval = await monitoring_engine.run_single_cycle()
+    summary = await monitoring_engine.run_cycle_with_summary(force_sample=True)
     return {
         "completed": True,
-        "interval_seconds": interval,
-        "last_cycle_at": (
-            monitoring_engine.last_cycle_at.isoformat()
-            if monitoring_engine.last_cycle_at
-            else None
-        ),
+        **summary,
     }
 
 
@@ -140,10 +135,12 @@ def get_dashboard_summary(db: Session = Depends(get_db)):
         last_discovery_time = latest_scan.completed_at or latest_scan.started_at
         if latest_scan.results_json:
             registered_ips = {d.ip_address for d in devices}
+            registered_macs = {d.mac_address for d in devices if d.mac_address}
             newly_discovered = sum(
                 1
                 for host in latest_scan.results_json
                 if host.get("ip_address") not in registered_ips
+                and (not host.get("mac_address") or host.get("mac_address") not in registered_macs)
             )
         else:
             newly_discovered = latest_scan.newly_discovered_count
@@ -176,7 +173,13 @@ def get_dashboard_summary(db: Session = Depends(get_db)):
     for row in reversed(trend_rows):
         ts = row.recorded_at.strftime("%H:%M:%S")
         if ts not in buckets:
-            buckets[ts] = {"time": ts, "online": 0, "offline": 0, "rtts": []}
+            buckets[ts] = {
+                "time": ts,
+                "recorded_at": row.recorded_at.isoformat(),
+                "online": 0,
+                "offline": 0,
+                "rtts": [],
+            }
         if row.new_status in ("online", "warning"):
             buckets[ts]["online"] += 1
         elif row.new_status == "offline":
@@ -187,6 +190,7 @@ def get_dashboard_summary(db: Session = Depends(get_db)):
     trends = [
         {
             "time": b["time"],
+            "recorded_at": b["recorded_at"],
             "online": b["online"],
             "offline": b["offline"],
             "avg_latency_ms": round(sum(b["rtts"]) / len(b["rtts"]), 2) if b["rtts"] else 0,
@@ -235,12 +239,16 @@ def get_dashboard_summary(db: Session = Depends(get_db)):
                 "id": a.id,
                 "device_id": a.device_id,
                 "device_name": a.device.device_name if a.device else "Network Discovery",
+                "ip_address": a.device.ip_address if a.device else None,
                 "alert_type": a.alert_type,
                 "severity": a.severity,
                 "title": a.title,
                 "description": a.description,
                 "is_active": a.is_active,
                 "acknowledged": a.acknowledged,
+                "acknowledged_by": a.acknowledged_by,
+                "acknowledged_at": a.acknowledged_at.isoformat() if a.acknowledged_at else None,
+                "resolved_at": a.resolved_at.isoformat() if a.resolved_at else None,
                 "created_at": a.created_at.isoformat(),
             }
             for a in recent_alerts

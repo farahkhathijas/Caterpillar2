@@ -1,7 +1,14 @@
 """IEEE MAC OUI vendor lookup table for industrial, networking, and compute hardware."""
+import gzip
+import json
+from functools import lru_cache
+from pathlib import Path
 from typing import Optional
 
+_IEEE_DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "ieee_oui.json.gz"
+
 # Verified IEEE OUI prefixes (24-bit uppercase colon-separated).
+# Checked first as curated industrial-friendly names; falls back to full IEEE MA-L/MA-M/MA-S table.
 # Returns None when unknown so the application never fabricates vendor names.
 OUI_VENDORS: dict[str, str] = {
     # Industrial Automation & Controls
@@ -120,13 +127,51 @@ OUI_VENDORS: dict[str, str] = {
 }
 
 
+@lru_cache(maxsize=1)
+def _load_ieee_oui_tables() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """Load offline IEEE MA-L (/24), MA-M (/28), and MA-S (/36) lookup tables."""
+    if not _IEEE_DATA_PATH.exists():
+        return {}, {}, {}
+    try:
+        with gzip.open(_IEEE_DATA_PATH, "rt", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return (
+            data.get("24", {}),
+            data.get("28", {}),
+            data.get("36", {}),
+        )
+    except Exception:
+        return {}, {}, {}
+
+
+def _extract_mac_hex(mac_address: Optional[str]) -> str:
+    if not mac_address:
+        return ""
+    return "".join(ch for ch in mac_address.strip().upper() if ch in "0123456789ABCDEF")
+
+
+def is_locally_administered_mac(mac_address: Optional[str]) -> bool:
+    """Return True if the MAC address has the IEEE Locally Administered (LAA / randomized) bit set."""
+    hex_str = _extract_mac_hex(mac_address)
+    if len(hex_str) < 2:
+        return False
+    first_octet = int(hex_str[:2], 16)
+    return bool(first_octet & 0x02) and not bool(first_octet & 0x01)
+
+
 def lookup_mac_vendor(mac_address: Optional[str]) -> Optional[str]:
     """Resolve IEEE OUI manufacturer from a normalized MAC address. Returns None if unknown."""
-    if not mac_address:
+    hex_str = _extract_mac_hex(mac_address)
+    if len(hex_str) < 6:
         return None
-    cleaned = mac_address.strip().upper().replace("-", ":")
-    parts = cleaned.split(":")
-    if len(parts) < 3:
-        return None
-    prefix = ":".join(parts[:3])
-    return OUI_VENDORS.get(prefix)
+
+    prefix24 = f"{hex_str[0:2]}:{hex_str[2:4]}:{hex_str[4:6]}"
+    if prefix24 in OUI_VENDORS:
+        return OUI_VENDORS[prefix24]
+
+    oui24, oui28, oui36 = _load_ieee_oui_tables()
+    if len(hex_str) >= 9 and hex_str[:9] in oui36:
+        return oui36[hex_str[:9]]
+    if len(hex_str) >= 7 and hex_str[:7] in oui28:
+        return oui28[hex_str[:7]]
+    return oui24.get(hex_str[:6])
